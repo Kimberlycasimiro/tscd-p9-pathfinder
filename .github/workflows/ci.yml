@@ -1,0 +1,157 @@
+name: CI Pipeline
+
+# Se ejecuta con cada push a master, en los pull request hacia master
+# y a mano desde la pestana Actions (workflow_dispatch).
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+# El token automatico del workflow solo necesita leer el repositorio.
+permissions:
+  contents: read
+
+jobs:
+  # Job 1: prepara el entorno, comprueba el proyecto y publica sus coordenadas Maven
+  archetype:
+    runs-on: ubuntu-22.04
+    outputs:
+      group: ${{ steps.coords.outputs.group }}
+      artifact: ${{ steps.coords.outputs.artifact }}
+      version: ${{ steps.coords.outputs.version }}
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Verificar que existe pom.xml
+        run: |
+          if [ -f pom.xml ]; then
+            echo "pom.xml found"
+          else
+            echo "Error: pom.xml not found."
+            exit 1
+          fi
+
+      - name: Extraer coordenadas Maven
+        id: coords
+        run: |
+          GROUP=$(mvn help:evaluate -Dexpression=project.groupId -q -DforceStdout)
+          ARTIFACT=$(mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout)
+          VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          echo "group=${GROUP}" >> "$GITHUB_OUTPUT"
+          echo "artifact=${ARTIFACT}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Coordenadas: ${GROUP}:${ARTIFACT}:${VERSION}"
+
+  # Job 2: compila, prueba y empaqueta en dos sistemas operativos (matriz, R2)
+  build:
+    needs: archetype
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      JAR: ${{ needs.archetype.outputs.artifact }}-${{ needs.archetype.outputs.version }}.jar
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Restaurar cache de dependencias
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-dependencies-${{ runner.os }}-${{ needs.archetype.outputs.artifact }}-${{ needs.archetype.outputs.version }}-${{ hashFiles('pom.xml') }}
+          restore-keys: |
+            maven-dependencies-${{ runner.os }}-${{ needs.archetype.outputs.artifact }}-
+
+      - name: Construir, probar y empaquetar
+        run: mvn -B clean compile test package verify
+
+      # Los artefactos se suben solo desde Ubuntu para no duplicarlos
+      - name: Guardar el JAR
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.archetype.outputs.artifact }}-${{ needs.archetype.outputs.version }}-jar
+          path: target/${{ env.JAR }}
+          retention-days: 30
+
+      # always(): el reporte se guarda aunque falle la comprobacion de cobertura,
+      # para poder diagnosticar el fallo
+      - name: Guardar el reporte de cobertura
+        if: always() && matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Job 3: comprueba el umbral de cobertura a partir del reporte que genero build
+  coverage-check:
+    runs-on: ubuntu-22.04
+    needs: [archetype, build]
+    steps:
+      - name: Configurar JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Descargar el reporte de cobertura
+        uses: actions/download-artifact@v4
+        with:
+          name: jacoco-report
+          path: reports
+
+      - name: Verificar el umbral de cobertura (80 %)
+        id: cov
+        run: |
+          THRESHOLD=80
+          # Contador LINE del informe completo (hijo directo de <report>)
+          COVERAGE=$(python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("reports/jacoco.xml").getroot()
+          line = next(c for c in root.findall("counter") if c.get("type") == "LINE")
+          missed, covered = int(line.get("missed")), int(line.get("covered"))
+          print(f"{100 * covered / (missed + covered):.2f}")
+          PY
+          )
+          echo "coverage=${COVERAGE}" >> "$GITHUB_OUTPUT"
+          if awk -v c="$COVERAGE" -v t="$THRESHOLD" 'BEGIN { exit !(c < t) }'; then
+            echo "Coverage below threshold: ${COVERAGE}%"
+            exit 1
+          fi
+          echo "Coverage meets the threshold: ${COVERAGE}%"
+
+      # R3: este paso solo se ejecuta con un push a master (no en pull request)
+      - name: Resumen de la version candidata (solo en master)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          {
+            echo "## Version candidata"
+            echo ""
+            echo "| Dato | Valor |"
+            echo "|---|---|"
+            echo "| Coordenadas | ${{ needs.archetype.outputs.group }}:${{ needs.archetype.outputs.artifact }}:${{ needs.archetype.outputs.version }} |"
+            echo "| Cobertura de lineas | ${{ steps.cov.outputs.coverage }} % |"
+            echo "| Commit | ${{ github.sha }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
